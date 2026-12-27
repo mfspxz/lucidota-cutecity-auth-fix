@@ -15736,42 +15736,142 @@ async function AccessibilityPage() {
 	});
 }
 //#endregion
-//#region app/chatgpt-auth.ts
-var USER_EMAIL_HEADER = "oai-authenticated-user-email";
-var USER_FULL_NAME_HEADER = "oai-authenticated-user-full-name";
-var USER_FULL_NAME_ENCODING_HEADER = "oai-authenticated-user-full-name-encoding";
-var PERCENT_ENCODED_UTF8 = "percent-encoded-utf-8";
-var SIGN_IN_PATH = "/signin-with-chatgpt";
-var SIGN_OUT_PATH = "/signout-with-chatgpt";
-var CALLBACK_PATH = "/callback";
-async function getChatGPTUser() {
-	const requestHeaders = await headers();
-	let email = requestHeaders.get(USER_EMAIL_HEADER);
-	if (!email && process.env.CUTE_CITY_LOCAL_ADMIN_EMAIL) email = process.env.CUTE_CITY_LOCAL_ADMIN_EMAIL;
-	if (!email) return null;
-	const encodedFullName = requestHeaders.get(USER_FULL_NAME_HEADER);
-	const fullName = encodedFullName && requestHeaders.get(USER_FULL_NAME_ENCODING_HEADER) === PERCENT_ENCODED_UTF8 ? safeDecodeURIComponent(encodedFullName) : null;
+//#region app/access-auth.ts
+var ACCESS_JWT_HEADER = "cf-access-jwt-assertion";
+var ACCESS_LOGOUT_PATH = "/cdn-cgi/access/logout";
+var JWKS_CACHE_TTL_MS = 10 * 60 * 1e3;
+var accessJwksCache = {
+	url: null,
+	keysByKid: null,
+	fetchedAt: 0
+};
+function normalizeTeamOrigin(teamDomain) {
+	if (!teamDomain) return null;
+	let value = String(teamDomain).trim();
+	if (!value) return null;
+	if (!/^https?:\/\//i.test(value)) value = `https://${value}`;
+	try {
+		const url = new URL(value);
+		if (url.protocol !== "https:") return null;
+		return url.origin;
+	} catch {
+		return null;
+	}
+}
+function accessConfig() {
+	const teamOrigin = normalizeTeamOrigin(process.env.CF_ACCESS_TEAM_DOMAIN);
+	const aud = (process.env.CF_ACCESS_AUD ?? "").trim();
+	if (!teamOrigin || !aud) return null;
 	return {
-		displayName: fullName ?? email,
-		email,
+		teamOrigin,
+		aud,
+		jwksUrl: (process.env.CF_ACCESS_JWKS_URL ?? "").trim() || `${teamOrigin}/cdn-cgi/access/certs`
+	};
+}
+function decodeBase64Url(value) {
+	const base64 = value.replace(/-/g, "+").replace(/_/g, "/");
+	const padded = base64 + "=".repeat((4 - base64.length % 4) % 4);
+	const binary = atob(padded);
+	const bytes = new Uint8Array(binary.length);
+	for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+	return bytes;
+}
+function decodeJwtJsonPart(value) {
+	return JSON.parse(new TextDecoder().decode(decodeBase64Url(value)));
+}
+async function fetchAccessKeys(jwksUrl) {
+	const response = await fetch(jwksUrl, { headers: { accept: "application/json" } });
+	if (!response.ok) return null;
+	const body = await response.json();
+	if (!body || !Array.isArray(body.keys)) return null;
+	const keysByKid = /* @__PURE__ */ new Map();
+	for (const jwk of body.keys) {
+		if (!jwk || jwk.kty !== "RSA" || typeof jwk.kid !== "string") continue;
+		try {
+			const key = await crypto.subtle.importKey("jwk", jwk, {
+				name: "RSASSA-PKCS1-v1_5",
+				hash: "SHA-256"
+			}, false, ["verify"]);
+			keysByKid.set(jwk.kid, key);
+		} catch {}
+	}
+	return keysByKid.size > 0 ? keysByKid : null;
+}
+async function getAccessVerificationKey(jwksUrl, kid, nowMs) {
+	const cacheFresh = accessJwksCache.url === jwksUrl && accessJwksCache.keysByKid && nowMs - accessJwksCache.fetchedAt < JWKS_CACHE_TTL_MS;
+	if (cacheFresh && accessJwksCache.keysByKid.has(kid)) return accessJwksCache.keysByKid.get(kid);
+	try {
+		const keysByKid = await fetchAccessKeys(jwksUrl);
+		if (keysByKid) accessJwksCache = {
+			url: jwksUrl,
+			keysByKid,
+			fetchedAt: nowMs
+		};
+	} catch {}
+	if (accessJwksCache.url === jwksUrl && accessJwksCache.keysByKid) return accessJwksCache.keysByKid.get(kid) ?? null;
+	return null;
+}
+async function verifyAccessJwt(token, config, nowMs = Date.now()) {
+	try {
+		if (!token || !config || !config.teamOrigin || !config.aud) return null;
+		const parts = String(token).split(".");
+		if (parts.length !== 3) return null;
+		const header = decodeJwtJsonPart(parts[0]);
+		if (!header || header.alg !== "RS256" || typeof header.kid !== "string") return null;
+		const payload = decodeJwtJsonPart(parts[1]);
+		if (!payload || typeof payload !== "object") return null;
+		const jwksUrl = config.jwksUrl || `${config.teamOrigin}/cdn-cgi/access/certs`;
+		const key = await getAccessVerificationKey(jwksUrl, header.kid, nowMs);
+		if (!key) return null;
+		const signingInput = new TextEncoder().encode(`${parts[0]}.${parts[1]}`);
+		const signature = decodeBase64Url(parts[2]);
+		if (!await crypto.subtle.verify({ name: "RSASSA-PKCS1-v1_5" }, key, signature, signingInput)) return null;
+		const nowSeconds = Math.floor(nowMs / 1e3);
+		if (payload.iss !== config.teamOrigin) return null;
+		const audiences = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
+		if (!audiences.includes(config.aud)) return null;
+		if (typeof payload.exp !== "number" || payload.exp <= nowSeconds) return null;
+		if (typeof payload.nbf === "number" && payload.nbf > nowSeconds) return null;
+		if (typeof payload.email !== "string" || !payload.email) return null;
+		return payload;
+	} catch {
+		return null;
+	}
+}
+async function getAccessUser() {
+	const config = accessConfig();
+	if (!config) return null;
+	const requestHeaders = await headers();
+	const token = requestHeaders.get(ACCESS_JWT_HEADER);
+	if (!token) return null;
+	const payload = await verifyAccessJwt(token, config);
+	if (!payload) return null;
+	const fullName = typeof payload.name === "string" && payload.name ? payload.name : null;
+	return {
+		displayName: fullName ?? payload.email,
+		email: payload.email,
 		fullName
 	};
 }
-async function requireChatGPTUser(returnTo) {
-	const user = await getChatGPTUser();
+async function requireAccessUser(returnTo) {
+	const user = await getAccessUser();
 	if (user) return user;
-	redirect(chatGPTSignInPath(returnTo));
+	if (!accessConfig()) notFound();
+	redirect(await accessSignInPath(returnTo));
 }
-function chatGPTSignInPath(returnTo) {
+async function accessSignInPath(returnTo) {
+	const config = accessConfig();
+	const requestHeaders = await headers();
+	const host = requestHeaders.get("host") ?? "cutecity.cc";
 	const safeReturnTo = safeRelativeReturnPath(returnTo);
-	return `${SIGN_IN_PATH}?return_to=${encodeURIComponent(safeReturnTo)}`;
+	if (!config) return safeReturnTo;
+	return `${config.teamOrigin}/cdn-cgi/access/login/${host}?redirect_url=${encodeURIComponent(safeReturnTo)}`;
 }
-function chatGPTSignOutPath(returnTo = "/") {
-	const safeReturnTo = safeRelativeReturnPath(returnTo);
-	return `${SIGN_OUT_PATH}?return_to=${encodeURIComponent(safeReturnTo)}`;
+function accessSignOutPath() {
+	return ACCESS_LOGOUT_PATH;
 }
 function safeRelativeReturnPath(value) {
-	if (!value.startsWith("/") || value.startsWith("//")) return "/";
+	if (!value || !value.startsWith("/") || value.startsWith("//")) return "/";
 	let url;
 	try {
 		url = new URL(value, "https://app.local");
@@ -15779,30 +15879,20 @@ function safeRelativeReturnPath(value) {
 		return "/";
 	}
 	if (url.origin !== "https://app.local") return "/";
-	if (isReservedAuthPath(url.pathname)) return "/";
+	if (url.pathname.startsWith("/cdn-cgi/")) return "/";
 	return `${url.pathname}${url.search}${url.hash}`;
-}
-function isReservedAuthPath(pathname) {
-	return pathname === SIGN_IN_PATH || pathname === SIGN_OUT_PATH || pathname === CALLBACK_PATH;
-}
-function safeDecodeURIComponent(value) {
-	try {
-		return decodeURIComponent(value);
-	} catch {
-		return null;
-	}
 }
 //#endregion
 //#region lib/admin-auth.ts
 var allowedAdminEmails = () => new Set((process.env.CUTE_CITY_ADMIN_EMAILS ?? "").split(",").map((email) => email.trim().toLowerCase()).filter(Boolean));
 var isAdmin = (user) => Boolean(user && allowedAdminEmails().has(user.email.toLowerCase()));
 async function requireAdminPage(returnTo = "/admin") {
-	const user = await requireChatGPTUser(returnTo);
+	const user = await requireAccessUser(returnTo);
 	if (!isAdmin(user)) notFound();
 	return user;
 }
 async function requireAdminApi() {
-	const user = await getChatGPTUser();
+	const user = await getAccessUser();
 	return isAdmin(user) ? user : null;
 }
 function isSameOrigin(request) {
@@ -15839,7 +15929,7 @@ async function AdminPage() {
 	return /* @__PURE__ */ (0, import_jsx_runtime_react_server.jsx)(AdminConsole, {
 		initial: await getAdminSnapshot(),
 		operator: user.displayName,
-		signOutHref: chatGPTSignOutPath("/")
+		signOutHref: accessSignOutPath()
 	});
 }
 //#endregion
